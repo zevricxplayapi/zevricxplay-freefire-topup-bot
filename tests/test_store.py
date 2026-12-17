@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import bot
 
@@ -33,6 +34,41 @@ class OrderStoreTests(unittest.TestCase):
         bot.create_order(123, "tester", pack, "12345678")
         self.assertEqual(len(bot.user_orders(123)), 1)
         self.assertEqual(bot.user_orders(456), [])
+
+    def test_paid_button_moves_owner_to_proof_step(self):
+        order_id = bot.create_order(
+            123, "tester", {"id": "diamonds_100", "name": "100 Diamonds", "price_inr": 80}, "12345678"
+        )
+        update = {
+            "callback_query": {
+                "id": "callback-1",
+                "from": {"id": 123},
+                "message": {"chat": {"id": 123}},
+                "data": f"paid:{order_id}",
+            }
+        }
+        with patch.object(bot, "send_message") as send_message, patch.object(bot, "telegram_api"):
+            bot.process_callback(update)
+        self.assertEqual(bot.get_stage(123), f"proof:{order_id}")
+        send_message.assert_called_once()
+
+    def test_uncaptioned_photo_does_not_crash(self):
+        message = {
+            "from": {"id": 123},
+            "chat": {"id": 123},
+            "photo": [{"file_id": "photo-id"}],
+        }
+        with patch.object(bot, "send_message") as send_message:
+            bot.process_message(message)
+        send_message.assert_called_once()
+
+    def test_failed_admin_notification_reopens_payment_proof_step(self):
+        order_id = bot.create_order(
+            123, "tester", {"id": "diamonds_100", "name": "100 Diamonds", "price_inr": 80}, "12345678"
+        )
+        with patch.object(bot, "notify_admins", return_value=0), patch.object(bot, "send_message"):
+            bot.save_payment_proof(123, order_id, proof_text="reference")
+        self.assertEqual(bot.get_order(order_id)["status"], "awaiting_payment")
 
 
 if __name__ == "__main__":

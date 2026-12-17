@@ -305,6 +305,7 @@ def save_payment_proof(user_id: int, order_id: int, proof_text: str | None = Non
         send_message(user_id, f"✅ Payment proof order #{order_id} ke liye admin ko bhej diya. Approval ke baad redeem code yahin milega.")
     else:
         log.error("No admin received proof for order %s", order_id)
+        transition_order(order_id, "pending_review", "awaiting_payment")
         send_message(user_id, "Proof submit nahi ho saka kyunki admin tak notification nahi pahunchi. Support se contact karein.", [support_button()])
 
 
@@ -363,6 +364,20 @@ def process_callback(update: dict[str, Any]) -> None:
     if data == "cancel":
         set_stage(sender_id, None)
         main_menu(chat_id, "Order cancel kar diya.")
+        answer_callback(query["id"])
+        return
+    if data.startswith("paid:"):
+        raw_order_id = data.partition(":")[2]
+        if not raw_order_id.isdigit():
+            answer_callback(query["id"], "Invalid order")
+            return
+        order_id = int(raw_order_id)
+        order = get_order(order_id)
+        if not order or order["user_id"] != sender_id or order["status"] != "awaiting_payment":
+            answer_callback(query["id"], "Order nahi mila ya pehle hi submit ho chuka hai")
+            return
+        set_stage(sender_id, f"proof:{order_id}")
+        send_message(chat_id, "Payment ka screenshot/photo ya transaction reference yahin bhejein. Admin payment verify karke approve karega.")
         answer_callback(query["id"])
         return
     if data.startswith(("approve:", "reject:")):
@@ -460,7 +475,8 @@ def process_message(message: dict[str, Any]) -> None:
     text = (message.get("text") or "").strip()
     photo = message.get("photo")
     caption = (message.get("caption") or "").strip()
-    if photo and caption.split(maxsplit=1)[0].split("@", 1)[0].lower() == "/setqr":
+    caption_parts = caption.split(maxsplit=1)
+    if photo and caption_parts and caption_parts[0].split("@", 1)[0].lower() == "/setqr":
         if not is_admin(user_id):
             send_message(chat_id, "QR sirf admin set kar sakta hai.")
             return
