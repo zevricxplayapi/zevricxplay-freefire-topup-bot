@@ -121,6 +121,16 @@ def load_catalog() -> list[dict[str, Any]]:
     return packs
 
 
+def ensure_catalog() -> None:
+    if CATALOG_PATH.exists():
+        return
+    default_catalog = ROOT / "catalog.json"
+    if CATALOG_PATH.resolve() == default_catalog.resolve():
+        raise FileNotFoundError(f"Default pack catalog not found: {default_catalog}")
+    CATALOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CATALOG_PATH.write_bytes(default_catalog.read_bytes())
+
+
 def save_catalog(packs: list[dict[str, Any]]) -> None:
     temporary = CATALOG_PATH.with_suffix(CATALOG_PATH.suffix + ".tmp")
     temporary.write_text(json.dumps({"packs": packs}, indent=2) + "\n", encoding="utf-8")
@@ -565,8 +575,9 @@ def run() -> None:
     if not ADMIN_IDS:
         raise SystemExit("At least one numeric ADMIN_USER_IDS value is required.")
     API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
-    load_catalog()
     init_db()
+    ensure_catalog()
+    load_catalog()
     offset_value = get_setting("last_update_id", "0")
     offset = int(offset_value) + 1
     log.info("Zevricxplay bot started; allowed admin accounts: %d", len(ADMIN_IDS))

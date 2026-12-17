@@ -10,9 +10,11 @@ class OrderStoreTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         bot.DB_PATH = Path(self.temp_dir.name) / "test.sqlite3"
+        self.original_catalog_path = bot.CATALOG_PATH
         bot.init_db()
 
     def tearDown(self):
+        bot.CATALOG_PATH = self.original_catalog_path
         self.temp_dir.cleanup()
 
     def test_order_status_requires_expected_current_state(self):
@@ -69,6 +71,11 @@ class OrderStoreTests(unittest.TestCase):
         with patch.object(bot, "notify_admins", return_value=0), patch.object(bot, "send_message"):
             bot.save_payment_proof(123, order_id, proof_text="reference")
         self.assertEqual(bot.get_order(order_id)["status"], "awaiting_payment")
+
+    def test_missing_persistent_catalog_is_seeded_from_repository_defaults(self):
+        bot.CATALOG_PATH = Path(self.temp_dir.name) / "data" / "catalog.json"
+        bot.ensure_catalog()
+        self.assertEqual(bot.load_catalog()[0]["id"], "diamonds_100")
 
 
 if __name__ == "__main__":

@@ -37,6 +37,16 @@ These are editable starter values, **not live-verified provider quotes**. Confir
 
 The first message from an admin account to the bot may require pressing **Start**. To find the numeric Telegram ID, use a trusted ID lookup bot or your own Telegram client/API; do not share bot tokens with lookup services.
 
+## Deploy on Railway
+
+1. Push this repository to GitHub and create a Railway project from the repository. `railway.json` starts the bot with `python bot.py` and restarts it if it exits.
+2. Add a Railway **Volume** mounted at `/data`. The bot stores its SQLite database and editable pack catalog there so orders and `/price` changes survive redeploys.
+3. In the Railway service's **Variables**, add `BOT_TOKEN`, `ADMIN_USER_IDS`, and `SUPPORT_USERNAME`. Also set `DB_PATH=/data/bot_data.sqlite3` and `CATALOG_PATH=/data/catalog.json`.
+4. Deploy and check the service logs for `Zevricxplay bot started`. Keep one running replica to avoid multiple polling processes.
+5. Once it is running, open a private chat with the bot, press **Start**, then send the QR image with `/setqr` as its caption.
+
+Continuous availability depends on the Railway plan and service settings; use an always-on plan and keep the service running. Never place the bot token or payment QR image in this repository.
+
 ## Admin commands
 
 - `/setqr` — send this command as the caption of the QR image.
@@ -51,7 +61,7 @@ The first message from an admin account to the bot may require pressing **Start*
 ## Data and operations
 
 - Orders, admin settings, and conversation state are stored in `bot_data.sqlite3` (override with `DB_PATH`). Back up this file securely.
-- Pack names and prices live in `catalog.json` (override with `CATALOG_PATH`). The `/price` command edits this file.
+- Pack names and prices live in `catalog.json` (override with `CATALOG_PATH`). The `/price` command edits this file; on Railway, keep it under `/data`.
 - Payment proof is forwarded to admins and is not stored in the order database. Restrict access to the bot and its hosting account.
 - Use `/cancel` to clear the current customer step. A customer can have up to three unfinished orders.
 - Run tests with `python -m unittest discover -s tests`.
