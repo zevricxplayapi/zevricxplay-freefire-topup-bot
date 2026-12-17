@@ -8,11 +8,11 @@ import re
 import sqlite3
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -63,6 +63,8 @@ def init_db() -> None:
                 pack_name TEXT NOT NULL,
                 price_inr INTEGER NOT NULL,
                 player_uid TEXT NOT NULL,
+                payment_method TEXT NOT NULL DEFAULT 'upi',
+                payment_amount TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
@@ -72,6 +74,11 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS sessions (user_id INTEGER PRIMARY KEY, stage TEXT NOT NULL);
             """
         )
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(orders)")}
+        if "payment_method" not in columns:
+            db.execute("ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'upi'")
+        if "payment_amount" not in columns:
+            db.execute("ALTER TABLE orders ADD COLUMN payment_amount TEXT NOT NULL DEFAULT ''")
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -141,13 +148,16 @@ def get_pack(pack_id: str) -> dict[str, Any] | None:
     return next((pack for pack in load_catalog() if pack["id"] == pack_id), None)
 
 
-def create_order(user_id: int, username: str, pack: dict[str, Any], player_uid: str) -> int:
+def create_order(user_id: int, username: str, pack: dict[str, Any], player_uid: str,
+                 payment_method: str = "upi", payment_amount: str = "") -> int:
     created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with db_connection() as db:
         cursor = db.execute(
-            "INSERT INTO orders(user_id, username, pack_id, pack_name, price_inr, player_uid, status, created_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, 'awaiting_payment', ?)",
-            (user_id, username, pack["id"], pack["name"], pack["price_inr"], player_uid, created_at),
+            "INSERT INTO orders(user_id, username, pack_id, pack_name, price_inr, player_uid, "
+            "payment_method, payment_amount, status, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?)",
+            (user_id, username, pack["id"], pack["name"], pack["price_inr"], player_uid,
+             payment_method, payment_amount, created_at),
         )
         return int(cursor.lastrowid)
 
@@ -255,9 +265,12 @@ def main_menu(chat_id: int, text: str = "Zevricxplay mein welcome! Free Fire MAX
 
 def order_summary(order: dict[str, Any]) -> str:
     username = f"@{order['username']}" if order["username"] else "(no username)"
+    payment_method = order.get("payment_method", "upi").upper()
+    payment_amount = order.get("payment_amount") or str(order["price_inr"])
+    currency = "USDT" if payment_method == "USDT" else "INR"
     return (
         f"Order #{order['id']}\nCustomer: {username} (ID {order['user_id']})\n"
-        f"Pack: {order['pack_name']}\nAmount: INR {order['price_inr']}\n"
+        f"Pack: {order['pack_name']}\nAmount to verify: {currency} {payment_amount} ({payment_method})\n"
         f"Player UID: {order['player_uid']}"
     )
 
@@ -327,6 +340,31 @@ def render_catalog(chat_id: int) -> None:
     send_message(chat_id, "Apna Free Fire MAX pack chunein. Prices INR mein hain:", keyboard)
 
 
+def payment_methods_keyboard() -> list[list[dict[str, str]]]:
+    methods = []
+    if get_setting("payment_qr_file_id_upi"):
+        methods.append([{"text": "🇮🇳 UPI (INR)", "callback_data": "method:upi"}])
+    if get_setting("payment_qr_file_id_usdt") and get_setting("usdt_inr_rate"):
+        methods.append([{"text": "₮ USDT (+5% service markup)", "callback_data": "method:usdt"}])
+    methods.append([{"text": "Cancel", "callback_data": "cancel"}])
+    return methods
+
+
+def quote_payment(pack: dict[str, Any], method: str) -> str:
+    if method == "upi":
+        return str(pack["price_inr"])
+    if method != "usdt":
+        raise ValueError("Unsupported payment method")
+    try:
+        rate = Decimal(get_setting("usdt_inr_rate"))
+    except InvalidOperation as error:
+        raise ValueError("USDT/INR rate is not configured") from error
+    if rate <= 0:
+        raise ValueError("USDT/INR rate must be positive")
+    amount = Decimal(pack["price_inr"]) / rate * Decimal("1.05")
+    return str(amount.quantize(Decimal("0.01"), rounding=ROUND_CEILING))
+
+
 def render_orders(chat_id: int, user_id: int) -> None:
     orders = user_orders(user_id)
     if not orders:
@@ -376,6 +414,52 @@ def process_callback(update: dict[str, Any]) -> None:
         main_menu(chat_id, "Order cancel kar diya.")
         answer_callback(query["id"])
         return
+    if data.startswith("method:"):
+        method = data.partition(":")[2]
+        stage = get_stage(sender_id)
+        if method not in {"upi", "usdt"} or not stage.startswith("method:"):
+            answer_callback(query["id"], "Order session expire ho gaya. Dobara pack chunein.")
+            return
+        _, _, session = stage.partition(":")
+        pack_id, separator, player_uid = session.partition(":")
+        pack = get_pack(pack_id) if separator else None
+        qr_file_id = get_setting(f"payment_qr_file_id_{method}")
+        if not pack or not player_uid.isdigit() or not qr_file_id:
+            set_stage(sender_id, None)
+            answer_callback(query["id"], "Payment method abhi available nahi")
+            return
+        if method == "usdt" and not get_setting("usdt_inr_rate"):
+            answer_callback(query["id"], "USDT rate abhi set nahi hai")
+            return
+        amount = quote_payment(pack, method)
+        order_id = create_order(
+            sender_id,
+            query["from"].get("username", ""),
+            pack,
+            player_uid,
+            method,
+            amount,
+        )
+        set_stage(sender_id, None)
+        amount_text = f"{amount} USDT" if method == "usdt" else f"₹{amount}"
+        network_note = (
+            "\nNetwork: apne wallet mein QR scan karke selected network verify karein; galat network se payment na karein."
+            if method == "usdt" else ""
+        )
+        telegram_api("sendPhoto", {
+            "chat_id": chat_id,
+            "photo": qr_file_id,
+            "caption": (
+                f"Order #{order_id}\nPack: {pack['name']}\nPayment: {amount_text}\n"
+                f"Player UID: {player_uid}{network_note}\n\n"
+                "Exact amount bhejein. Payment ke baad proof button dabayein. Admin payment verify karega."
+            ),
+            "reply_markup": {"inline_keyboard": [[
+                {"text": "✅ I have paid — submit proof", "callback_data": f"paid:{order_id}"}
+            ]]},
+        })
+        answer_callback(query["id"])
+        return
     if data.startswith("paid:"):
         raw_order_id = data.partition(":")[2]
         if not raw_order_id.isdigit():
@@ -421,13 +505,25 @@ def process_callback(update: dict[str, Any]) -> None:
 
 def handle_admin_command(message: dict[str, Any], text: str, user_id: int, chat_id: int) -> bool:
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower()
-    if command not in {"/price", "/orders", "/deliver", "/setqr"}:
+    if command not in {"/price", "/orders", "/deliver", "/setqr", "/usdtrate"}:
         return False
     if not is_admin(user_id):
         send_message(chat_id, "Ye command sirf bot admin chala sakta hai.")
         return True
     if command == "/setqr":
-        send_message(chat_id, "QR set karne ke liye apni QR image ko `/setqr` caption ke saath photo ke roop mein bhejein.")
+        send_message(chat_id, "QR image ko caption `/setqr upi` ya `/setqr usdt` ke saath bhejein.")
+    elif command == "/usdtrate":
+        parts = text.split()
+        try:
+            rate = Decimal(parts[1]) if len(parts) == 2 else Decimal("0")
+        except InvalidOperation:
+            rate = Decimal("0")
+        if not Decimal("1") <= rate <= Decimal("1000"):
+            send_message(chat_id, "Use: `/usdtrate INR_per_USDT`\nExample: `/usdtrate 85` (apne current rate ke hisaab se set karein)")
+            return True
+        normalized_rate = format(rate.normalize(), "f")
+        set_setting("usdt_inr_rate", normalized_rate)
+        send_message(chat_id, f"✅ USDT conversion rate ₹{normalized_rate} per USDT set hai. Checkout par 5% service markup lagega.")
     elif command == "/price":
         parts = text.split()
         if len(parts) != 3 or not parts[2].isdigit() or not 1 <= int(parts[2]) <= 100000:
@@ -490,8 +586,13 @@ def process_message(message: dict[str, Any]) -> None:
         if not is_admin(user_id):
             send_message(chat_id, "QR sirf admin set kar sakta hai.")
             return
-        set_setting("payment_qr_file_id", photo[-1]["file_id"])
-        send_message(chat_id, "✅ Payment QR set ho gaya. Customers ko ab ye QR checkout par dikhega.")
+        qr_parts = caption.split()
+        method = qr_parts[1].lower() if len(qr_parts) == 2 else ""
+        if method not in {"upi", "usdt"}:
+            send_message(chat_id, "Caption mein method likhein: `/setqr upi` ya `/setqr usdt`.")
+            return
+        set_setting(f"payment_qr_file_id_{method}", photo[-1]["file_id"])
+        send_message(chat_id, f"✅ {method.upper()} QR set ho gaya. Customers ko ye payment option checkout par dikhega.")
         return
     if text.startswith("/") and text.split(maxsplit=1)[0].split("@", 1)[0].lower() in {"/start", "/help", "/cancel"}:
         command = text.split(maxsplit=1)[0].split("@", 1)[0].lower()
@@ -499,7 +600,7 @@ def process_message(message: dict[str, Any]) -> None:
             set_stage(user_id, None)
             main_menu(chat_id)
         elif command == "/help":
-            send_message(chat_id, f"Order mein pack chunein, Player UID dein, payment QR par pay karke proof bhejein. Admin payment check karke approve karega; redeem code manually bheja jayega. Password/OTP kabhi share na karein.\nSupport: @{SUPPORT_USERNAME}", [[{"text": "💎 Top-up packs", "callback_data": "catalog"}], support_button()])
+            send_message(chat_id, f"Pack aur payment method chunein, Player UID dein, QR par pay karke proof bhejein. Admin payment check karke approve karega; redeem code manually bheja jayega. Password/OTP kabhi share na karein.\nSupport: @{SUPPORT_USERNAME}", [[{"text": "💎 Top-up packs", "callback_data": "catalog"}], support_button()])
         else:
             set_stage(user_id, None)
             main_menu(chat_id, "Current step cancel kar diya.")
@@ -512,25 +613,18 @@ def process_message(message: dict[str, Any]) -> None:
         if not re.fullmatch(r"[0-9]{6,20}", player_uid):
             send_message(chat_id, "Player UID 6–20 digits ka hota hai. UID dobara bhejein ya /cancel karein.")
             return
-        qr_file_id = get_setting("payment_qr_file_id")
-        if not qr_file_id:
-            set_stage(user_id, None)
-            send_message(chat_id, "Store ka payment QR abhi set nahi hai. Payment na karein; support se contact karein.", [support_button()])
-            return
         pack = get_pack(stage[4:])
         if not pack:
             set_stage(user_id, None)
             send_message(chat_id, "Pack ab available nahi. /start karke dobara chunein.")
             return
-        username = message["from"].get("username", "")
-        order_id = create_order(user_id, username, pack, player_uid)
-        set_stage(user_id, None)
-        telegram_api("sendPhoto", {
-            "chat_id": chat_id,
-            "photo": qr_file_id,
-            "caption": f"Order #{order_id}\nPack: {pack['name']}\nAmount: ₹{pack['price_inr']}\nPlayer UID: {player_uid}\n\nIs QR par exact amount pay karein. Payment ke baad button dabakar screenshot/reference bhejein.",
-            "reply_markup": {"inline_keyboard": [[{"text": "✅ I have paid — submit proof", "callback_data": f"paid:{order_id}"}]]},
-        })
+        methods = payment_methods_keyboard()
+        if len(methods) == 1:
+            set_stage(user_id, None)
+            send_message(chat_id, "Payment QR abhi set nahi hua hai. Payment na karein; baad mein try karein ya support se baat karein.", [support_button()])
+            return
+        set_stage(user_id, f"method:{pack['id']}:{player_uid}")
+        send_message(chat_id, f"{pack['name']} — ₹{pack['price_inr']}. Payment method chunein:", methods)
         return
     if stage.startswith("proof:"):
         order_part = stage.partition(":")[2]
